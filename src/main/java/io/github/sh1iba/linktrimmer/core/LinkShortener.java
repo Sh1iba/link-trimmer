@@ -4,10 +4,13 @@ import java.net.URI;
 import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.regex.Pattern;
 
 public final class LinkShortener {
     private static final String ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     private static final int CODE_LENGTH = 7;
+    private static final Pattern CODE_PATTERN = Pattern.compile("[0-9A-Za-z]{" + CODE_LENGTH + "}");
 
     private final SecureRandom random = new SecureRandom();
     private final Map<String, URI> links = new HashMap<>();
@@ -19,6 +22,14 @@ public final class LinkShortener {
             code = generateCode();
         } while (links.putIfAbsent(code, target) != null);
         return code;
+    }
+
+    public Optional<URI> findTarget(String code) {
+        return Optional.ofNullable(links.get(code));
+    }
+
+    public static boolean isCode(String value) {
+        return CODE_PATTERN.matcher(value).matches();
     }
 
     private String generateCode() {
