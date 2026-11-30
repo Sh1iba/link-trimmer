@@ -1,6 +1,9 @@
 package io.github.sh1iba.linktrimmer.core;
 
+import io.github.sh1iba.linktrimmer.core.LinkStore.Snapshot;
+
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.security.SecureRandom;
 import java.util.HashSet;
@@ -19,10 +22,18 @@ public final class LinkShortener {
     private static final Pattern CODE_PATTERN = Pattern.compile("[0-9A-Za-z]{" + CODE_LENGTH + "}");
 
     private final SecureRandom random = new SecureRandom();
-    private final Map<String, Link> links = new LinkedHashMap<>();
-    private final Set<String> issuedCodes = new HashSet<>();
-    private final Set<UUID> users = new HashSet<>();
-    private UUID activeUser;
+    private final LinkStore store;
+    private Snapshot state;
+
+    public LinkShortener() {
+        store = null;
+        state = Snapshot.empty();
+    }
+
+    public LinkShortener(LinkStore store) throws IOException {
+        this.store = store;
+        state = store.load();
+    }
 
     public String shorten(String url) {
         return shorten(url, DEFAULT_LIMIT);
@@ -31,21 +42,26 @@ public final class LinkShortener {
     public String shorten(String url, int limit) {
         requirePositiveLimit(limit);
         URI target = parseTarget(url);
-        if (activeUser == null) {
+        UUID owner = state.activeUser();
+        Set<UUID> users = new HashSet<>(state.users());
+        if (owner == null) {
             do {
-                activeUser = UUID.randomUUID();
-            } while (!users.add(activeUser));
+                owner = UUID.randomUUID();
+            } while (!users.add(owner));
         }
+        Set<String> issuedCodes = new HashSet<>(state.issuedCodes());
         String code;
         do {
             code = generateCode();
         } while (!issuedCodes.add(code));
-        links.put(code, new Link(code, target, activeUser, limit, 0));
+        Map<String, Link> links = new LinkedHashMap<>(state.links());
+        links.put(code, new Link(code, target, owner, limit, 0));
+        save(new Snapshot(links, issuedCodes, users, owner));
         return code;
     }
 
     public VisitResult visit(String code, Browser browser) throws IOException {
-        Link link = links.get(code);
+        Link link = state.links().get(code);
         if (link == null) {
             return VisitResult.NOT_FOUND;
         }
@@ -53,42 +69,76 @@ public final class LinkShortener {
             return VisitResult.LIMIT_REACHED;
         }
 
-        browser.open(link.target());
+        Snapshot previous = state;
         Link updated = new Link(code, link.target(), link.owner(), link.limit(), link.visits() + 1);
-        links.put(code, updated);
+        replaceLink(updated);
+        try {
+            browser.open(link.target());
+        } catch (IOException | RuntimeException browserFailure) {
+            try {
+                save(previous);
+            } catch (UncheckedIOException storageFailure) {
+                storageFailure.addSuppressed(browserFailure);
+                throw storageFailure;
+            }
+            throw browserFailure;
+        }
         return updated.isExhausted() ? VisitResult.LAST_VISIT : VisitResult.OPENED;
     }
 
     public Optional<UUID> activeUser() {
-        return Optional.ofNullable(activeUser);
+        return Optional.ofNullable(state.activeUser());
     }
 
     public void startNewProfile() {
-        activeUser = null;
+        selectProfile(null);
     }
 
     public void useProfile(UUID user) {
-        if (!users.contains(user)) {
+        if (!state.users().contains(user)) {
             throw new IllegalArgumentException("Профиль с таким UUID не найден.");
         }
-        activeUser = user;
+        selectProfile(user);
     }
 
     public List<Link> myLinks() {
-        return links.values().stream().filter(link -> link.owner().equals(activeUser)).toList();
+        return state.links().values().stream().filter(link -> link.owner().equals(state.activeUser())).toList();
     }
 
     public void delete(String code) {
         Link link = requireOwnedLink(code);
+        Map<String, Link> links = new LinkedHashMap<>(state.links());
         links.remove(link.code());
+        save(new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser()));
     }
 
     public Link changeLimit(String code, int limit) {
         requirePositiveLimit(limit);
         Link link = requireOwnedLink(code);
         Link updated = new Link(code, link.target(), link.owner(), limit, link.visits());
-        links.put(code, updated);
+        replaceLink(updated);
         return updated;
+    }
+
+    private void selectProfile(UUID user) {
+        save(new Snapshot(state.links(), state.issuedCodes(), state.users(), user));
+    }
+
+    private void replaceLink(Link updated) {
+        Map<String, Link> links = new LinkedHashMap<>(state.links());
+        links.put(updated.code(), updated);
+        save(new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser()));
+    }
+
+    private void save(Snapshot next) {
+        if (store != null) {
+            try {
+                store.save(next);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        state = next;
     }
 
     private static void requirePositiveLimit(int limit) {
@@ -98,8 +148,8 @@ public final class LinkShortener {
     }
 
     private Link requireOwnedLink(String code) {
-        Link link = links.get(code);
-        if (link == null || !link.owner().equals(activeUser)) {
+        Link link = state.links().get(code);
+        if (link == null || !link.owner().equals(state.activeUser())) {
             throw new IllegalArgumentException("Ссылка не найдена среди ваших ссылок.");
         }
         return link;

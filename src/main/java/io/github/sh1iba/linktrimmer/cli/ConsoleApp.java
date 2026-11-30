@@ -4,6 +4,7 @@ import io.github.sh1iba.linktrimmer.core.LinkShortener;
 
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.util.Scanner;
 import java.util.UUID;
 
@@ -30,6 +31,8 @@ public final class ConsoleApp {
             }
             try {
                 execute(line, output);
+            } catch (UncheckedIOException e) {
+                output.println("Не удалось сохранить данные: " + e.getCause().getMessage());
             } catch (IllegalArgumentException e) {
                 output.println(e.getMessage());
             }
