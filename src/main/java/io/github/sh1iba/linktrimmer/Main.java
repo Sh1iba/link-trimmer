@@ -50,15 +50,11 @@ public class Main {
             var store = new PropertiesLinkStore(data.resolve("links.properties"));
             var links = new LinkShortener(store, Clock.systemUTC(), config.policy());
             links.expire();
+            var app = new ConsoleApp(links, Main::browse);
             try (var cleanup = Executors.newSingleThreadScheduledExecutor()) {
-                cleanup.scheduleWithFixedDelay(() -> {
-                    try {
-                        links.expire();
-                    } catch (UncheckedIOException e) {
-                        System.err.println("Не удалось удалить просроченные ссылки: " + e.getMessage());
-                    }
-                }, config.cleanupSeconds(), config.cleanupSeconds(), TimeUnit.SECONDS);
-                new ConsoleApp(links, Main::browse).run(input, System.out);
+                cleanup.scheduleWithFixedDelay(() -> app.showNewNotifications(System.out),
+                        config.cleanupSeconds(), config.cleanupSeconds(), TimeUnit.SECONDS);
+                app.run(input, System.out);
             }
         }
     }

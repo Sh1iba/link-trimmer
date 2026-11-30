@@ -9,6 +9,7 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,7 +82,7 @@ public final class LinkShortener {
         } while (!issuedCodes.add(code));
         Map<String, Link> links = new LinkedHashMap<>(state.links());
         links.put(code, new Link(code, target, owner, limit, 0, clock.instant().plus(policy.lifetime())));
-        save(new Snapshot(links, issuedCodes, users, owner, state.expiredCodes()));
+        save(new Snapshot(links, issuedCodes, users, owner, state.expiredCodes(), state.notices()));
         return code;
     }
 
@@ -97,7 +98,7 @@ public final class LinkShortener {
 
         Snapshot previous = state;
         Link updated = link.withCounts(link.limit(), link.visits() + 1);
-        replaceLink(updated);
+        replaceLink(link, updated);
         try {
             browser.open(link.target());
         } catch (IOException | RuntimeException browserFailure) {
@@ -143,7 +144,7 @@ public final class LinkShortener {
         requireValidLimit(limit);
         Link link = requireOwnedLink(code);
         Link updated = link.withCounts(limit, link.visits());
-        replaceLink(updated);
+        replaceLink(link, updated);
         return updated;
     }
 
@@ -155,25 +156,41 @@ public final class LinkShortener {
         }
         Map<String, Link> links = new LinkedHashMap<>(state.links());
         Set<String> expiredCodes = new HashSet<>(state.expiredCodes());
+        var notices = new ArrayList<>(state.notices());
         for (Link link : expired) {
             links.remove(link.code());
             expiredCodes.add(link.code());
+            notices.add(notice(link, NoticeReason.EXPIRED));
         }
-        save(snapshot(links, expiredCodes));
+        save(new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser(), expiredCodes, notices));
+    }
+
+    public synchronized List<Notice> myNotices() {
+        expire();
+        return state.notices().stream().filter(notice -> notice.owner().equals(state.activeUser())).toList();
+    }
+
+    private Notice notice(Link link, NoticeReason reason) {
+        return new Notice(UUID.randomUUID(), link.owner(), link.code(), clock.instant(), reason);
     }
 
     private Snapshot snapshot(Map<String, Link> links, Set<String> expiredCodes) {
-        return new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser(), expiredCodes);
+        return new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser(), expiredCodes, state.notices());
     }
 
     private void selectProfile(UUID user) {
-        save(new Snapshot(state.links(), state.issuedCodes(), state.users(), user, state.expiredCodes()));
+        save(new Snapshot(state.links(), state.issuedCodes(), state.users(), user, state.expiredCodes(), state.notices()));
     }
 
-    private void replaceLink(Link updated) {
+    private void replaceLink(Link previous, Link updated) {
         Map<String, Link> links = new LinkedHashMap<>(state.links());
         links.put(updated.code(), updated);
-        save(snapshot(links, state.expiredCodes()));
+        List<Notice> notices = state.notices();
+        if (!previous.isExhausted() && updated.isExhausted()) {
+            notices = new ArrayList<>(notices);
+            notices.add(notice(updated, NoticeReason.LIMIT_REACHED));
+        }
+        save(new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser(), state.expiredCodes(), notices));
     }
 
     private void save(Snapshot next) {
@@ -250,6 +267,10 @@ public final class LinkShortener {
     }
 
     public enum VisitResult { NOT_FOUND, EXPIRED, LIMIT_REACHED, LAST_VISIT, OPENED }
+
+    public record Notice(UUID id, UUID owner, String code, Instant time, NoticeReason reason) {}
+
+    public enum NoticeReason { LIMIT_REACHED, EXPIRED }
 
     @FunctionalInterface
     public interface Browser {

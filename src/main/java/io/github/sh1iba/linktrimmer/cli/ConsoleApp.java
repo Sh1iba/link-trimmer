@@ -5,7 +5,9 @@ import io.github.sh1iba.linktrimmer.core.LinkShortener;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
+import java.util.HashSet;
 import java.util.Scanner;
+import java.util.Set;
 import java.util.UUID;
 
 public final class ConsoleApp {
@@ -13,6 +15,7 @@ public final class ConsoleApp {
 
     private final LinkShortener shortener;
     private final LinkShortener.Browser browser;
+    private final Set<UUID> displayedNotices = new HashSet<>();
 
     public ConsoleApp(LinkShortener shortener, LinkShortener.Browser browser) {
         this.shortener = shortener;
@@ -21,6 +24,7 @@ public final class ConsoleApp {
 
     public void run(Scanner input, PrintStream output) {
         output.println("Введите длинный URL для сокращения или короткую ссылку для перехода. Справка: help.");
+        showNewNotifications(output);
         while (input.hasNextLine()) {
             String line = input.nextLine().strip();
             if (line.equals("exit")) {
@@ -36,10 +40,23 @@ public final class ConsoleApp {
             } catch (IllegalArgumentException e) {
                 output.println(e.getMessage());
             }
+            showNewNotifications(output);
         }
     }
 
-    private void execute(String line, PrintStream output) {
+    public synchronized void showNewNotifications(PrintStream output) {
+        try {
+            for (var notice : shortener.myNotices()) {
+                if (displayedNotices.add(notice.id())) {
+                    output.println("Уведомление владельца: " + formatNotice(notice));
+                }
+            }
+        } catch (UncheckedIOException e) {
+            output.println("Не удалось проверить срок действия ссылок: " + e.getMessage());
+        }
+    }
+
+    private synchronized void execute(String line, PrintStream output) {
         String[] parts = line.split("\\s+", 2);
         switch (parts[0]) {
             case "help" -> output.println("""
@@ -52,6 +69,7 @@ public final class ConsoleApp {
                     list                     Показать свои ссылки
                     limit <ссылка> <число>   Изменить общий лимит своей ссылки
                     delete <ссылка / код>    Удалить свою ссылку
+                    notices                  Показать историю уведомлений
                     exit                     Выйти
 
                     Пример: shorten https://example.org/docs 3
@@ -94,6 +112,13 @@ public final class ConsoleApp {
                 shortener.delete(extractCode(argument(parts, "delete <ссылка / код>")));
                 output.println("Ссылка удалена.");
             }
+            case "notices" -> {
+                var notices = shortener.myNotices();
+                if (notices.isEmpty()) {
+                    output.println("Уведомлений нет.");
+                }
+                notices.forEach(notice -> output.println(formatNotice(notice)));
+            }
             default -> {
                 if (line.startsWith(SHORT_URL_PREFIX) || LinkShortener.isCode(line)) {
                     open(extractCode(line), output);
@@ -102,6 +127,14 @@ public final class ConsoleApp {
                 }
             }
         }
+    }
+
+    private static String formatNotice(LinkShortener.Notice notice) {
+        String reason = switch (notice.reason()) {
+            case EXPIRED -> "истёк срок действия";
+            case LIMIT_REACHED -> "исчерпан лимит переходов";
+        };
+        return notice.time() + " | " + SHORT_URL_PREFIX + notice.code() + " | " + reason;
     }
 
     private void shorten(String url, int limit, PrintStream output) {

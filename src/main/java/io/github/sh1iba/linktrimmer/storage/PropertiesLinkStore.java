@@ -2,6 +2,8 @@ package io.github.sh1iba.linktrimmer.storage;
 
 import io.github.sh1iba.linktrimmer.core.LinkShortener;
 import io.github.sh1iba.linktrimmer.core.LinkShortener.Link;
+import io.github.sh1iba.linktrimmer.core.LinkShortener.Notice;
+import io.github.sh1iba.linktrimmer.core.LinkShortener.NoticeReason;
 import io.github.sh1iba.linktrimmer.core.LinkStore;
 
 import java.io.IOException;
@@ -10,6 +12,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DateTimeException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Properties;
@@ -23,6 +27,7 @@ public final class PropertiesLinkStore implements LinkStore {
     private static final String USER = "user.";
     private static final String CODE = "code.";
     private static final String LINK = "link.";
+    private static final String NOTICE = "notice.";
     private final Path file;
 
     public PropertiesLinkStore(Path file) {
@@ -53,6 +58,7 @@ public final class PropertiesLinkStore implements LinkStore {
         var codes = new HashSet<String>();
         var expiredCodes = new HashSet<String>();
         var links = new LinkedHashMap<String, Link>();
+        var notices = new ArrayList<Notice>();
         for (String key : properties.stringPropertyNames().stream().sorted().toList()) {
             if (key.startsWith(USER)) {
                 users.add(UUID.fromString(key.substring(USER.length())));
@@ -68,16 +74,29 @@ public final class PropertiesLinkStore implements LinkStore {
             } else if (key.startsWith(LINK)) {
                 String code = key.substring(LINK.length());
                 links.put(code, decodeLink(code, properties.getProperty(key)));
+            } else if (key.startsWith(NOTICE)) {
+                notices.add(decodeNotice(key.substring(NOTICE.length()), properties.getProperty(key)));
             }
         }
         String active = properties.getProperty("activeUser");
         UUID activeUser = active == null ? null : UUID.fromString(active);
         if ((activeUser != null && !users.contains(activeUser)) || !codes.containsAll(links.keySet())
                 || links.values().stream().anyMatch(link -> !users.contains(link.owner())
-                        || expiredCodes.contains(link.code()))) {
+                        || expiredCodes.contains(link.code()))
+                || notices.stream().anyMatch(notice -> !users.contains(notice.owner()) || !codes.contains(notice.code()))) {
             throw new IllegalArgumentException("В записях отсутствует профиль владельца или короткий код.");
         }
-        return new Snapshot(links, codes, users, activeUser, expiredCodes);
+        notices.sort(Comparator.comparing(Notice::time).thenComparing(Notice::id));
+        return new Snapshot(links, codes, users, activeUser, expiredCodes, notices);
+    }
+
+    private static Notice decodeNotice(String id, String value) {
+        String[] fields = value.split("\t", -1);
+        if (fields.length != 4) {
+            throw new IllegalArgumentException("Некорректная запись уведомления " + id);
+        }
+        return new Notice(UUID.fromString(id), UUID.fromString(fields[0]), fields[1],
+                Instant.parse(fields[2]), NoticeReason.valueOf(fields[3]));
     }
 
     private static Link decodeLink(String code, String value) {
@@ -109,6 +128,9 @@ public final class PropertiesLinkStore implements LinkStore {
         snapshot.links().values().forEach(link -> properties.setProperty(LINK + link.code(),
                 String.join("\t", link.owner().toString(), link.target().toString(),
                         Integer.toString(link.limit()), Integer.toString(link.visits()), link.expiresAt().toString())));
+        snapshot.notices().forEach(notice -> properties.setProperty(NOTICE + notice.id(),
+                String.join("\t", notice.owner().toString(), notice.code(), notice.time().toString(),
+                        notice.reason().name())));
 
         Path temporary = Files.createTempFile(file.getParent(), "links-", ".tmp");
         try {

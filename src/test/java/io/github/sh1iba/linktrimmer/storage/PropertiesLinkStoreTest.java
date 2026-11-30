@@ -63,6 +63,7 @@ class PropertiesLinkStoreTest {
         assertThrows(IOException.class, () -> links.visit(code, target -> { throw new IOException("failed"); }));
         var reopened = new LinkShortener(store);
         assertEquals(0, reopened.myLinks().getFirst().visits());
+        assertTrue(reopened.myNotices().isEmpty());
         assertEquals(LAST_VISIT, reopened.visit(code, target -> {}));
     }
 

@@ -85,7 +85,9 @@ class LinkShortenerTest {
         links.visit(code, uri -> {});
         assertEquals(1, links.changeLimit(code, 2).visits());
         assertEquals(LAST_VISIT, links.visit(code, uri -> {}));
+        links.changeLimit(code, 3);
         assertTrue(links.changeLimit(code, 1).isExhausted());
+        assertEquals(3, links.myNotices().size());
         assertEquals(LIMIT_REACHED, links.visit(code, uri -> fail("Exhausted link opened")));
     }
 }

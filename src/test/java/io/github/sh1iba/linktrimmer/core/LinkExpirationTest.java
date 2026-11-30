@@ -72,6 +72,32 @@ class LinkExpirationTest {
         assertEquals(1, restored.myLinks().getFirst().visits());
     }
 
+    @Test
+    void expiryAndLimitNoticesArePrivateAndSurviveRestart() throws IOException {
+        var store = new PropertiesLinkStore(directory.resolve("links.properties"));
+        var policy = new LinkShortener.Policy(Duration.ofHours(1), 3, 5);
+        var links = new LinkShortener(store, clock, policy);
+        String code = links.shorten("https://example.org", 1);
+        var owner = links.activeUser().orElseThrow();
+        links.startNewProfile();
+        links.shorten("https://example.org/visitor");
+        assertEquals(LAST_VISIT, links.visit(code, target -> {}));
+        assertEquals(LIMIT_REACHED, links.visit(code, target -> fail("Exhausted link opened")));
+        assertTrue(links.myNotices().isEmpty());
+
+        clock.now = clock.now.plus(policy.lifetime());
+        links.expire();
+        links.expire();
+        var reopened = new LinkShortener(store, clock, policy);
+        assertEquals(1, reopened.myNotices().size());
+        reopened.useProfile(owner);
+        var notices = reopened.myNotices();
+        assertEquals(2, notices.size());
+        assertTrue(notices.stream().allMatch(notice -> notice.code().equals(code)));
+        assertEquals(LinkShortener.NoticeReason.LIMIT_REACHED, notices.getFirst().reason());
+        assertEquals(LinkShortener.NoticeReason.EXPIRED, notices.getLast().reason());
+    }
+
     private static final class TestClock extends Clock {
         private Instant now = Instant.parse("2026-01-01T00:00:00Z");
 
