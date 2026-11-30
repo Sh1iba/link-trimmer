@@ -44,7 +44,7 @@ public final class ConsoleApp {
         switch (parts[0]) {
             case "help" -> output.println("""
                     <URL>                    Сократить адрес с лимитом по умолчанию
-                    shorten <URL> <лимит>    Сократить адрес с заданным лимитом
+                    shorten <URL> [лимит]    Сократить адрес с необязательным лимитом
                     <короткая ссылка / код>  Открыть адрес в браузере
                     whoami                   Показать UUID активного профиля
                     new                      Переключиться на новый профиль
@@ -53,6 +53,8 @@ public final class ConsoleApp {
                     limit <ссылка> <число>   Изменить общий лимит своей ссылки
                     delete <ссылка / код>    Удалить свою ссылку
                     exit                     Выйти
+
+                    Пример: shorten https://example.org/docs 3
                     """);
             case "whoami" -> showProfile(output);
             case "new" -> {
@@ -69,13 +71,19 @@ public final class ConsoleApp {
                     output.println("У вас пока нет ссылок.");
                 }
                 for (var link : links) {
-                    output.printf("%s%s → %s | переходы: %d/%d%s%n", SHORT_URL_PREFIX, link.code(),
-                            link.target(), link.visits(), link.limit(), link.isExhausted() ? " | лимит исчерпан" : "");
+                    output.printf("%s%s → %s | переходы: %d/%d | до %s%s%n", SHORT_URL_PREFIX, link.code(),
+                            link.target(), link.visits(), link.limit(), link.expiresAt(),
+                            link.isExhausted() ? " | лимит исчерпан" : "");
                 }
             }
             case "shorten" -> {
-                var arguments = twoArguments(parts, "shorten <URL> <лимит>");
-                shorten(arguments[0], parseLimit(arguments[1]), output);
+                String syntax = "shorten <URL> [лимит]";
+                var arguments = argument(parts, syntax).split("\\s+");
+                if (arguments.length > 2) {
+                    throw new IllegalArgumentException("Формат команды: " + syntax);
+                }
+                int limit = arguments.length == 2 ? parseLimit(arguments[1]) : shortener.defaultLimit();
+                shorten(arguments[0], limit, output);
             }
             case "limit" -> {
                 var arguments = twoArguments(parts, "limit <ссылка / код> <лимит>");
@@ -90,7 +98,7 @@ public final class ConsoleApp {
                 if (line.startsWith(SHORT_URL_PREFIX) || LinkShortener.isCode(line)) {
                     open(extractCode(line), output);
                 } else {
-                    shorten(line, LinkShortener.DEFAULT_LIMIT, output);
+                    shorten(line, shortener.defaultLimit(), output);
                 }
             }
         }
@@ -152,6 +160,7 @@ public final class ConsoleApp {
         try {
             output.println(switch (shortener.visit(code, browser)) {
                 case NOT_FOUND -> "Короткая ссылка не найдена.";
+                case EXPIRED -> "Ссылка недоступна: истёк срок действия.";
                 case LIMIT_REACHED -> "Ссылка недоступна: лимит переходов исчерпан.";
                 case LAST_VISIT -> "Ссылка передана браузеру. Лимит переходов исчерпан.";
                 case OPENED -> "Ссылка передана браузеру.";

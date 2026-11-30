@@ -6,6 +6,9 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -16,31 +19,53 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 public final class LinkShortener {
-    public static final int DEFAULT_LIMIT = 10;
+    private static final Policy DEFAULT_POLICY = new Policy(Duration.ofDays(1), 10, 1_000_000);
     private static final String ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     private static final int CODE_LENGTH = 7;
     private static final Pattern CODE_PATTERN = Pattern.compile("[0-9A-Za-z]{" + CODE_LENGTH + "}");
 
     private final SecureRandom random = new SecureRandom();
     private final LinkStore store;
+    private final Clock clock;
+    private final Policy policy;
     private Snapshot state;
 
     public LinkShortener() {
         store = null;
+        clock = Clock.systemUTC();
+        policy = DEFAULT_POLICY;
         state = Snapshot.empty();
     }
 
     public LinkShortener(LinkStore store) throws IOException {
+        this(store, Clock.systemUTC(), DEFAULT_POLICY);
+    }
+
+    public LinkShortener(LinkStore store, Clock clock, Policy policy) throws IOException {
         this.store = store;
+        this.clock = clock;
+        this.policy = policy;
         state = store.load();
+        if (state.links().values().stream().anyMatch(link -> link.expiresAt() == null)) {
+            Instant deadline = clock.instant().plus(policy.lifetime());
+            Map<String, Link> links = new LinkedHashMap<>(state.links());
+            links.replaceAll((code, link) -> link.expiresAt() == null
+                    ? new Link(code, link.target(), link.owner(), link.limit(), link.visits(), deadline) : link);
+            state = snapshot(links, state.expiredCodes());
+            store.save(state);
+        }
     }
 
     public String shorten(String url) {
-        return shorten(url, DEFAULT_LIMIT);
+        return shorten(url, policy.defaultLimit());
     }
 
-    public String shorten(String url, int limit) {
-        requirePositiveLimit(limit);
+    public int defaultLimit() {
+        return policy.defaultLimit();
+    }
+
+    public synchronized String shorten(String url, int limit) {
+        requireValidLimit(limit);
         URI target = parseTarget(url);
         UUID owner = state.activeUser();
         Set<UUID> users = new HashSet<>(state.users());
@@ -55,22 +80,23 @@ public final class LinkShortener {
             code = generateCode();
         } while (!issuedCodes.add(code));
         Map<String, Link> links = new LinkedHashMap<>(state.links());
-        links.put(code, new Link(code, target, owner, limit, 0));
-        save(new Snapshot(links, issuedCodes, users, owner));
+        links.put(code, new Link(code, target, owner, limit, 0, clock.instant().plus(policy.lifetime())));
+        save(new Snapshot(links, issuedCodes, users, owner, state.expiredCodes()));
         return code;
     }
 
-    public VisitResult visit(String code, Browser browser) throws IOException {
+    public synchronized VisitResult visit(String code, Browser browser) throws IOException {
+        expire();
         Link link = state.links().get(code);
         if (link == null) {
-            return VisitResult.NOT_FOUND;
+            return state.expiredCodes().contains(code) ? VisitResult.EXPIRED : VisitResult.NOT_FOUND;
         }
         if (link.isExhausted()) {
             return VisitResult.LIMIT_REACHED;
         }
 
         Snapshot previous = state;
-        Link updated = new Link(code, link.target(), link.owner(), link.limit(), link.visits() + 1);
+        Link updated = link.withCounts(link.limit(), link.visits() + 1);
         replaceLink(updated);
         try {
             browser.open(link.target());
@@ -86,48 +112,68 @@ public final class LinkShortener {
         return updated.isExhausted() ? VisitResult.LAST_VISIT : VisitResult.OPENED;
     }
 
-    public Optional<UUID> activeUser() {
+    public synchronized Optional<UUID> activeUser() {
         return Optional.ofNullable(state.activeUser());
     }
 
-    public void startNewProfile() {
+    public synchronized void startNewProfile() {
         selectProfile(null);
     }
 
-    public void useProfile(UUID user) {
+    public synchronized void useProfile(UUID user) {
         if (!state.users().contains(user)) {
             throw new IllegalArgumentException("Профиль с таким UUID не найден.");
         }
         selectProfile(user);
     }
 
-    public List<Link> myLinks() {
+    public synchronized List<Link> myLinks() {
+        expire();
         return state.links().values().stream().filter(link -> link.owner().equals(state.activeUser())).toList();
     }
 
-    public void delete(String code) {
+    public synchronized void delete(String code) {
         Link link = requireOwnedLink(code);
         Map<String, Link> links = new LinkedHashMap<>(state.links());
         links.remove(link.code());
-        save(new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser()));
+        save(snapshot(links, state.expiredCodes()));
     }
 
-    public Link changeLimit(String code, int limit) {
-        requirePositiveLimit(limit);
+    public synchronized Link changeLimit(String code, int limit) {
+        requireValidLimit(limit);
         Link link = requireOwnedLink(code);
-        Link updated = new Link(code, link.target(), link.owner(), limit, link.visits());
+        Link updated = link.withCounts(limit, link.visits());
         replaceLink(updated);
         return updated;
     }
 
+    public synchronized void expire() {
+        Instant now = clock.instant();
+        var expired = state.links().values().stream().filter(link -> !link.expiresAt().isAfter(now)).toList();
+        if (expired.isEmpty()) {
+            return;
+        }
+        Map<String, Link> links = new LinkedHashMap<>(state.links());
+        Set<String> expiredCodes = new HashSet<>(state.expiredCodes());
+        for (Link link : expired) {
+            links.remove(link.code());
+            expiredCodes.add(link.code());
+        }
+        save(snapshot(links, expiredCodes));
+    }
+
+    private Snapshot snapshot(Map<String, Link> links, Set<String> expiredCodes) {
+        return new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser(), expiredCodes);
+    }
+
     private void selectProfile(UUID user) {
-        save(new Snapshot(state.links(), state.issuedCodes(), state.users(), user));
+        save(new Snapshot(state.links(), state.issuedCodes(), state.users(), user, state.expiredCodes()));
     }
 
     private void replaceLink(Link updated) {
         Map<String, Link> links = new LinkedHashMap<>(state.links());
         links.put(updated.code(), updated);
-        save(new Snapshot(links, state.issuedCodes(), state.users(), state.activeUser()));
+        save(snapshot(links, state.expiredCodes()));
     }
 
     private void save(Snapshot next) {
@@ -141,13 +187,14 @@ public final class LinkShortener {
         state = next;
     }
 
-    private static void requirePositiveLimit(int limit) {
-        if (limit < 1) {
-            throw new IllegalArgumentException("Лимит должен быть положительным целым числом.");
+    private void requireValidLimit(int limit) {
+        if (limit < 1 || limit > policy.maxLimit()) {
+            throw new IllegalArgumentException("Введите целый лимит от 1 до " + policy.maxLimit() + ".");
         }
     }
 
     private Link requireOwnedLink(String code) {
+        expire();
         Link link = state.links().get(code);
         if (link == null || !link.owner().equals(state.activeUser())) {
             throw new IllegalArgumentException("Ссылка не найдена среди ваших ссылок.");
@@ -184,13 +231,25 @@ public final class LinkShortener {
         return target;
     }
 
-    public record Link(String code, URI target, UUID owner, int limit, int visits) {
+    public record Link(String code, URI target, UUID owner, int limit, int visits, Instant expiresAt) {
         public boolean isExhausted() {
             return visits >= limit;
         }
+
+        private Link withCounts(int limit, int visits) {
+            return new Link(code, target, owner, limit, visits, expiresAt);
+        }
     }
 
-    public enum VisitResult { NOT_FOUND, LIMIT_REACHED, LAST_VISIT, OPENED }
+    public record Policy(Duration lifetime, int defaultLimit, int maxLimit) {
+        public Policy {
+            if (lifetime.isNegative() || lifetime.isZero() || defaultLimit < 1 || defaultLimit > maxLimit) {
+                throw new IllegalArgumentException("Некорректные настройки срока действия или лимита.");
+            }
+        }
+    }
+
+    public enum VisitResult { NOT_FOUND, EXPIRED, LIMIT_REACHED, LAST_VISIT, OPENED }
 
     @FunctionalInterface
     public interface Browser {

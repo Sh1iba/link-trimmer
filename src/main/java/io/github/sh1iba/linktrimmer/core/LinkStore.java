@@ -12,15 +12,17 @@ public interface LinkStore {
 
     void save(Snapshot snapshot) throws IOException;
 
-    record Snapshot(Map<String, LinkShortener.Link> links, Set<String> issuedCodes, Set<UUID> users, UUID activeUser) {
+    record Snapshot(Map<String, LinkShortener.Link> links, Set<String> issuedCodes, Set<UUID> users, UUID activeUser,
+                    Set<String> expiredCodes) {
         public Snapshot {
             links = Collections.unmodifiableMap(new LinkedHashMap<>(links));
             issuedCodes = Set.copyOf(issuedCodes);
             users = Set.copyOf(users);
+            expiredCodes = Set.copyOf(expiredCodes);
         }
 
         public static Snapshot empty() {
-            return new Snapshot(Map.of(), Set.of(), Set.of(), null);
+            return new Snapshot(Map.of(), Set.of(), Set.of(), null, Set.of());
         }
     }
 }

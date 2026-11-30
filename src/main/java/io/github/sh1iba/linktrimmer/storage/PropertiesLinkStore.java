@@ -8,6 +8,8 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.DateTimeException;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Properties;
@@ -17,7 +19,7 @@ import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
 public final class PropertiesLinkStore implements LinkStore {
-    private static final String VERSION = "1";
+    private static final String VERSION = "2";
     private static final String USER = "user.";
     private static final String CODE = "code.";
     private static final String LINK = "link.";
@@ -36,11 +38,12 @@ public final class PropertiesLinkStore implements LinkStore {
         var properties = new Properties();
         try (var input = Files.newInputStream(file)) {
             properties.load(input);
-            if (!VERSION.equals(properties.getProperty("version"))) {
+            String version = properties.getProperty("version");
+            if (!VERSION.equals(version) && !"1".equals(version)) {
                 throw new IllegalArgumentException("Неподдерживаемая версия формата.");
             }
             return decode(properties);
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | DateTimeException e) {
             throw new IOException("Некорректное хранилище " + file + ": " + e.getMessage(), e);
         }
     }
@@ -48,6 +51,7 @@ public final class PropertiesLinkStore implements LinkStore {
     private static Snapshot decode(Properties properties) {
         var users = new HashSet<UUID>();
         var codes = new HashSet<String>();
+        var expiredCodes = new HashSet<String>();
         var links = new LinkedHashMap<String, Link>();
         for (String key : properties.stringPropertyNames().stream().sorted().toList()) {
             if (key.startsWith(USER)) {
@@ -58,6 +62,9 @@ public final class PropertiesLinkStore implements LinkStore {
                     throw new IllegalArgumentException("Некорректный короткий код " + code);
                 }
                 codes.add(code);
+                if ("expired".equals(properties.getProperty(key))) {
+                    expiredCodes.add(code);
+                }
             } else if (key.startsWith(LINK)) {
                 String code = key.substring(LINK.length());
                 links.put(code, decodeLink(code, properties.getProperty(key)));
@@ -66,15 +73,16 @@ public final class PropertiesLinkStore implements LinkStore {
         String active = properties.getProperty("activeUser");
         UUID activeUser = active == null ? null : UUID.fromString(active);
         if ((activeUser != null && !users.contains(activeUser)) || !codes.containsAll(links.keySet())
-                || links.values().stream().anyMatch(link -> !users.contains(link.owner()))) {
+                || links.values().stream().anyMatch(link -> !users.contains(link.owner())
+                        || expiredCodes.contains(link.code()))) {
             throw new IllegalArgumentException("В записях отсутствует профиль владельца или короткий код.");
         }
-        return new Snapshot(links, codes, users, activeUser);
+        return new Snapshot(links, codes, users, activeUser, expiredCodes);
     }
 
     private static Link decodeLink(String code, String value) {
         String[] fields = value.split("\t", -1);
-        if (fields.length != 4) {
+        if (fields.length != 4 && fields.length != 5) {
             throw new IllegalArgumentException("Некорректная запись ссылки " + code);
         }
         URI target = URI.create(fields[1]);
@@ -84,7 +92,8 @@ public final class PropertiesLinkStore implements LinkStore {
                 || !("http".equalsIgnoreCase(target.getScheme()) || "https".equalsIgnoreCase(target.getScheme()))) {
             throw new IllegalArgumentException("Некорректная запись ссылки " + code);
         }
-        return new Link(code, target, UUID.fromString(fields[0]), limit, visits);
+        Instant expiresAt = fields.length == 5 ? Instant.parse(fields[4]) : null;
+        return new Link(code, target, UUID.fromString(fields[0]), limit, visits, expiresAt);
     }
 
     @Override
@@ -95,10 +104,11 @@ public final class PropertiesLinkStore implements LinkStore {
             properties.setProperty("activeUser", snapshot.activeUser().toString());
         }
         snapshot.users().forEach(user -> properties.setProperty(USER + user, ""));
-        snapshot.issuedCodes().forEach(code -> properties.setProperty(CODE + code, ""));
+        snapshot.issuedCodes().forEach(code -> properties.setProperty(CODE + code,
+                snapshot.expiredCodes().contains(code) ? "expired" : ""));
         snapshot.links().values().forEach(link -> properties.setProperty(LINK + link.code(),
                 String.join("\t", link.owner().toString(), link.target().toString(),
-                        Integer.toString(link.limit()), Integer.toString(link.visits()))));
+                        Integer.toString(link.limit()), Integer.toString(link.visits()), link.expiresAt().toString())));
 
         Path temporary = Files.createTempFile(file.getParent(), "links-", ".tmp");
         try {
