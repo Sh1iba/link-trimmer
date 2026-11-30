@@ -4,7 +4,6 @@ import io.github.sh1iba.linktrimmer.core.LinkShortener;
 
 import java.io.IOException;
 import java.io.PrintStream;
-import java.net.URI;
 import java.util.Scanner;
 import java.util.UUID;
 
@@ -12,9 +11,9 @@ public final class ConsoleApp {
     private static final String SHORT_URL_PREFIX = "https://link-trimmer.local/";
 
     private final LinkShortener shortener;
-    private final Browser browser;
+    private final LinkShortener.Browser browser;
 
-    public ConsoleApp(LinkShortener shortener, Browser browser) {
+    public ConsoleApp(LinkShortener shortener, LinkShortener.Browser browser) {
         this.shortener = shortener;
         this.browser = browser;
     }
@@ -41,12 +40,14 @@ public final class ConsoleApp {
         String[] parts = line.split("\\s+", 2);
         switch (parts[0]) {
             case "help" -> output.println("""
-                    <URL>                    Сократить адрес
+                    <URL>                    Сократить адрес с лимитом по умолчанию
+                    shorten <URL> <лимит>    Сократить адрес с заданным лимитом
                     <короткая ссылка / код>  Открыть адрес в браузере
                     whoami                   Показать UUID активного профиля
                     new                      Переключиться на новый профиль
                     use <UUID>               Вернуться к существующему профилю
                     list                     Показать свои ссылки
+                    limit <ссылка> <число>   Изменить общий лимит своей ссылки
                     delete <ссылка / код>    Удалить свою ссылку
                     exit                     Выйти
                     """);
@@ -64,7 +65,19 @@ public final class ConsoleApp {
                 if (links.isEmpty()) {
                     output.println("У вас пока нет ссылок.");
                 }
-                links.forEach(link -> output.println(SHORT_URL_PREFIX + link.code() + " → " + link.target()));
+                for (var link : links) {
+                    output.printf("%s%s → %s | переходы: %d/%d%s%n", SHORT_URL_PREFIX, link.code(),
+                            link.target(), link.visits(), link.limit(), link.isExhausted() ? " | лимит исчерпан" : "");
+                }
+            }
+            case "shorten" -> {
+                var arguments = twoArguments(parts, "shorten <URL> <лимит>");
+                shorten(arguments[0], parseLimit(arguments[1]), output);
+            }
+            case "limit" -> {
+                var arguments = twoArguments(parts, "limit <ссылка / код> <лимит>");
+                var link = shortener.changeLimit(extractCode(arguments[0]), parseLimit(arguments[1]));
+                output.println(link.isExhausted() ? "Лимит обновлён. Ссылка недоступна." : "Лимит обновлён.");
             }
             case "delete" -> {
                 shortener.delete(extractCode(argument(parts, "delete <ссылка / код>")));
@@ -74,13 +87,17 @@ public final class ConsoleApp {
                 if (line.startsWith(SHORT_URL_PREFIX) || LinkShortener.isCode(line)) {
                     open(extractCode(line), output);
                 } else {
-                    boolean firstLink = shortener.activeUser().isEmpty();
-                    output.println(SHORT_URL_PREFIX + shortener.shorten(line));
-                    if (firstLink) {
-                        showProfile(output);
-                    }
+                    shorten(line, LinkShortener.DEFAULT_LIMIT, output);
                 }
             }
+        }
+    }
+
+    private void shorten(String url, int limit, PrintStream output) {
+        boolean firstLink = shortener.activeUser().isEmpty();
+        output.println(SHORT_URL_PREFIX + shortener.shorten(url, limit));
+        if (firstLink) {
+            showProfile(output);
         }
     }
 
@@ -94,6 +111,22 @@ public final class ConsoleApp {
             throw new IllegalArgumentException("Формат команды: " + syntax);
         }
         return parts[1];
+    }
+
+    private static String[] twoArguments(String[] parts, String syntax) {
+        String[] values = argument(parts, syntax).split("\\s+");
+        if (values.length != 2) {
+            throw new IllegalArgumentException("Формат команды: " + syntax);
+        }
+        return values;
+    }
+
+    private static int parseLimit(String value) {
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Лимит должен быть положительным целым числом.", e);
+        }
     }
 
     private static UUID parseUser(String value) {
@@ -113,21 +146,16 @@ public final class ConsoleApp {
     }
 
     private void open(String code, PrintStream output) {
-        var target = shortener.findTarget(code);
-        if (target.isEmpty()) {
-            output.println("Короткая ссылка не найдена.");
-            return;
-        }
         try {
-            browser.open(target.get());
-            output.println("Ссылка передана браузеру.");
+            output.println(switch (shortener.visit(code, browser)) {
+                case NOT_FOUND -> "Короткая ссылка не найдена.";
+                case LIMIT_REACHED -> "Ссылка недоступна: лимит переходов исчерпан.";
+                case LAST_VISIT -> "Ссылка передана браузеру. Лимит переходов исчерпан.";
+                case OPENED -> "Ссылка передана браузеру.";
+            });
         } catch (IOException | UnsupportedOperationException | SecurityException e) {
             output.println("Не удалось открыть браузер: " + e.getMessage());
         }
     }
 
-    @FunctionalInterface
-    public interface Browser {
-        void open(URI target) throws IOException;
-    }
 }
